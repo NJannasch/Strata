@@ -118,6 +118,46 @@ void test_online_probability_calibration() {
     CHECK(c.rounds() == 80 && c.width_count(2) == 80, "round and width histograms must track observations");
 }
 
+void test_tree_choose_observe_and_capture_guard() {
+    strata::spec::HybridSpecController c;
+    const double t5090[8] = {4.15, 4.98, 5.05, 5.40, 5.87, 6.26, 7.08, 8.87};
+    for (int w = 1; w <= 8; ++w) c.seed_width(w, t5090[w - 1]);
+
+    // Bounds & invalid inputs
+    const int32_t par_ok[6] = {-1, 0, 0, 1, 2, 3};
+    const float reach_ok[6] = {1.0f, 0.55f, 0.42f, 0.50f, 0.38f, 0.04f};
+    CHECK(c.choose_tree(nullptr, reach_ok, 6, 8) == 1, "null parent must return 1");
+    CHECK(c.choose_tree(par_ok, nullptr, 6, 8) == 1, "null reach must return 1");
+    CHECK(c.choose_tree(par_ok, reach_ok, 1, 8) == 1, "tree_n=1 must return 1");
+    CHECK(c.choose_tree(par_ok, reach_ok, 6, 1) == 1, "cap=1 must return 1");
+
+    // Branching 2-child tree at uncertain root (0.55 + 0.42) with strong continuations (0.50, 0.38)
+    // and weak tail node 5 (0.04): should include the branching nodes and drop tail node 5.
+    const int w_br = c.choose_tree(par_ok, reach_ok, 6, 8);
+    CHECK(w_br >= 3 && w_br <= 5, "branching tree should admit high-value branches and prune weak tail");
+
+    // Non-finite reach values must not produce out-of-bounds width.
+    const float bad_reach[4] = {1.0f, std::numeric_limits<float>::quiet_NaN(), 0.5f, -1.0f};
+    const int w_bad = c.choose_tree(par_ok, bad_reach, 4, 8);
+    CHECK(w_bad >= 1 && w_bad <= 4, "non-finite reach must stay within [1, tree_n]");
+
+    // First observe_tree at width 4 simulates a cold CUDA/HIP tree-graph capture (+1.4 ms, inside 2.2x):
+    // tree_warmed_[4] must guard T(4) so the first capture never poisons the curve.
+    const int32_t path[3] = {0, 2, 4};
+    const double t4_before = c.t_ms(4);
+    c.observe_tree(4, 2, par_ok, reach_ok, 6, path, 3, 6.80);
+    CHECK(std::fabs(c.t_ms(4) - t4_before) < 1e-9, "first observe_tree must not poison T(4) with capture spike");
+
+    // Second observe_tree at width 4 is steady-state and must smoothly EMA-update T(4).
+    c.observe_tree(4, 2, par_ok, reach_ok, 6, path, 3, 5.80);
+    CHECK(c.t_ms(4) > t4_before && c.t_ms(4) < 5.80, "second steady observe_tree should EMA-update T(4)");
+
+    // Bounded path_n / tree_n safety (w=12 with smaller tree_n=6 and path_n=2 must stay safe under ASan).
+    c.observe_tree(12, 6, par_ok, reach_ok, 6, path, 2, 11.2);
+    c.observe_tree(12, 6, par_ok, reach_ok, 6, path, 2, 11.2);
+    CHECK(std::fabs(c.t_ms(12) - 11.2) < 1e-9, "steady observe_tree must record T(12) even when tree_n < w");
+}
+
 }  // namespace
 
 int main() {
@@ -126,6 +166,7 @@ int main() {
     test_outlier_clamping_and_bounded_dprob();
     test_cliff_avoidance_two_gpu_shapes();
     test_online_probability_calibration();
+    test_tree_choose_observe_and_capture_guard();
     if (g_fail != 0) {
         std::fprintf(stderr, "hybridspec_test: %d failure(s)\n", g_fail);
         return 1;

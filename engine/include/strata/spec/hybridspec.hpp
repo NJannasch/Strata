@@ -16,7 +16,8 @@
 //      conditional acceptance probabilities p_hat(dprob) via 10 smoothed bins.
 //   3. Tracks live workload throughput R = ema_tok / ema_ms and chooses:
 //         W* = argmax_{W in 1..cap} ( E_cal[tokens(W)] - R * T(W) )
-//      (Dinkelbach's theorem for maximizing long-run renewal-reward throughput).
+//      for both linear DFlash2 chains (`choose`) and best-first UBTree / TreeWY
+//      trees (`choose_tree`).
 //
 // Draft policy only: target verification and sampling are untouched, so greedy
 // outputs stay bit-identical to stock Strata.
@@ -41,6 +42,7 @@ public:
         for (int w = 0; w <= kMaxW; ++w) {
             t_ms_[w] = 0.0;
             t_n_[w] = 0;
+            tree_warmed_[w] = false;
         }
         // Gentle Beta prior slightly below diagonal (typical DFlash2 calibration),
         // weight = 10 so real workload rounds dominate within ~20-40 steps.
@@ -136,6 +138,41 @@ public:
         return best_w;
     }
 
+    /// Choose optimal rooted tree prefix size W* in [1, min(cap, kMaxW, tree_n)] for a
+    /// best-first UBTree / TreeWY plan (TreePlan / TreePlan16) using calibrated edge
+    /// probabilities and real measured per-width latencies T(W).
+    int choose_tree(const int32_t* parent, const float* reach, int tree_n, int cap) const {
+        if (parent == nullptr || reach == nullptr || tree_n <= 1 || cap <= 1) return 1;
+        const int max_w = std::min({cap, kMaxW, tree_n});
+        const double R = std::clamp(ema_tok_ / std::max(1.0, ema_ms_), 0.02, 2.0);
+
+        double cal_reach[kMaxW] = {};
+        cal_reach[0] = 1.0;
+
+        int best_w = 1;
+        double best_score = 1.0 - R * t_ms(1);
+        double e_tok = 1.0;
+
+        for (int w = 2; w <= max_w; ++w) {
+            const int u = w - 1;
+            const int p = parent[u];
+            const double r_u = std::isfinite((double) reach[u]) ? (double) reach[u] : 0.0;
+            const double r_p = (p >= 0 && p < u && std::isfinite((double) reach[p]))
+                                   ? std::max(1e-6, (double) reach[p])
+                                   : 1.0;
+            const double p_edge_raw = std::clamp(r_u / r_p, 0.0, 1.0);
+            const double parent_cal = (p >= 0 && p < u) ? cal_reach[p] : 1.0;
+            cal_reach[u] = parent_cal * calibrated_prob(p_edge_raw);
+            e_tok += cal_reach[u];
+            const double score = e_tok - R * t_ms(w);
+            if (score > best_score) {
+                best_score = score;
+                best_w = w;
+            }
+        }
+        return best_w;
+    }
+
     /// Update per-width latency T(W) for executed width w, live R, and empirical probability
     /// calibration over the available prefix dprob[0..min(w - 1, dprob_n) - 1].
     void observe(int w, int accepted, const float* dprob, int dprob_n, double round_ms) {
@@ -144,37 +181,49 @@ public:
         ++total_rounds_;
         ++w_hist_[w];
 
-        // 1. Update T(w) with outlier clamping so one OS/cache stall cannot poison T(w).
-        if (std::isfinite(round_ms) && round_ms > 0.2 && round_ms < 250.0) {
-            if (t_n_[w] == 0) {
-                t_ms_[w] = round_ms;
-                t_n_[w] = 1;
-            } else if (round_ms <= 2.2 * t_ms_[w] && round_ms >= 0.45 * t_ms_[w]) {
-                const double alpha = t_n_[w] < 16 ? 0.15 : 0.06;
-                t_ms_[w] = (1.0 - alpha) * t_ms_[w] + alpha * round_ms;
-                ++t_n_[w];
-            }
+        observe_latency_and_rate(w, acc, round_ms);
 
-            // 2. Update live workload throughput R = ema_tok / ema_ms.
-            const double r_alpha = 0.04;
-            ema_tok_ = (1.0 - r_alpha) * ema_tok_ + r_alpha * (double) (acc + 1);
-            ema_ms_ = (1.0 - r_alpha) * ema_ms_ + r_alpha * std::min(round_ms, 2.2 * t_ms(w));
-        }
-
-        // 3. Update conditional acceptance calibration for every draft position reached and available.
+        // Update conditional acceptance calibration for every draft position reached and available.
         const int n_drafts = std::min(w - 1, std::max(0, dprob_n));
         if (dprob != nullptr && n_drafts > 0) {
             const int reached = std::min(acc + 1, n_drafts);
             for (int j = 0; j < reached; ++j) {
-                const double raw = std::isfinite((double) dprob[j]) ? (double) dprob[j] : 0.0;
-                const int b = std::clamp((int) (std::clamp(raw, 0.0, 0.9999) * kBins), 0, kBins - 1);
-                constexpr double kMaxWeight = 400.0;
-                if (bin_tot_[b] >= kMaxWeight) {
-                    bin_acc_[b] *= 0.98;
-                    bin_tot_[b] *= 0.98;
-                }
-                bin_tot_[b] += 1.0;
-                if (j < acc) bin_acc_[b] += 1.0;
+                observe_bin((double) dprob[j], j < acc);
+            }
+        }
+    }
+
+    /// Observe a verified UBTree / TreeWY round: updates T(w), live R, and calibrates every
+    /// tree edge whose parent lay on the accepted path path[0..min(accepted, path_n - 1)].
+    /// Skips the latency update on the very first tree execution of width w so one-time
+    /// CUDA/HIP tree-graph capture overhead cannot poison T(w).
+    void observe_tree(int w, int accepted, const int32_t* parent, const float* reach, int tree_n,
+                      const int32_t* path, int path_n, double round_ms) {
+        if (w < 1 || w > kMaxW) return;
+        const int acc = std::clamp(accepted, 0, w - 1);
+        ++total_rounds_;
+        ++w_hist_[w];
+
+        if (!tree_warmed_[w]) {
+            tree_warmed_[w] = true;
+        } else {
+            observe_latency_and_rate(w, acc, round_ms);
+        }
+
+        const int lim = std::min({w, kMaxW, std::max(0, tree_n)});
+        if (parent != nullptr && reach != nullptr && path != nullptr && path_n > 0 && lim >= 2) {
+            uint32_t on_path = 0u;
+            const int p_lim = std::min(acc + 1, path_n);
+            for (int k = 0; k < p_lim; ++k) {
+                const int u = path[k];
+                if (u >= 0 && u < lim) on_path |= (1u << u);
+            }
+            for (int u = 1; u < lim; ++u) {
+                const int p = parent[u];
+                if (p < 0 || p >= u || ((on_path >> p) & 1u) == 0u) continue;
+                const double r_u = std::isfinite((double) reach[u]) ? (double) reach[u] : 0.0;
+                const double r_p = std::isfinite((double) reach[p]) ? std::max(1e-6, (double) reach[p]) : 1.0;
+                observe_bin(r_u / r_p, ((on_path >> u) & 1u) != 0u);
             }
         }
     }
@@ -201,8 +250,36 @@ public:
     }
 
 private:
+    void observe_latency_and_rate(int w, int acc, double round_ms) {
+        if (!std::isfinite(round_ms) || round_ms <= 0.2 || round_ms >= 250.0) return;
+        if (t_n_[w] == 0) {
+            t_ms_[w] = round_ms;
+            t_n_[w] = 1;
+        } else if (round_ms <= 2.2 * t_ms_[w] && round_ms >= 0.45 * t_ms_[w]) {
+            const double alpha = t_n_[w] < 16 ? 0.15 : 0.06;
+            t_ms_[w] = (1.0 - alpha) * t_ms_[w] + alpha * round_ms;
+            ++t_n_[w];
+        }
+        const double r_alpha = 0.04;
+        ema_tok_ = (1.0 - r_alpha) * ema_tok_ + r_alpha * (double) (acc + 1);
+        ema_ms_ = (1.0 - r_alpha) * ema_ms_ + r_alpha * std::min(round_ms, 2.2 * t_ms(w));
+    }
+
+    void observe_bin(double raw_p, bool accepted) {
+        const double raw = std::isfinite(raw_p) ? raw_p : 0.0;
+        const int b = std::clamp((int) (std::clamp(raw, 0.0, 0.9999) * kBins), 0, kBins - 1);
+        constexpr double kMaxWeight = 400.0;
+        if (bin_tot_[b] >= kMaxWeight) {
+            bin_acc_[b] *= 0.98;
+            bin_tot_[b] *= 0.98;
+        }
+        bin_tot_[b] += 1.0;
+        if (accepted) bin_acc_[b] += 1.0;
+    }
+
     std::array<double, kMaxW + 1> t_ms_{};
     std::array<int, kMaxW + 1> t_n_{};
+    std::array<bool, kMaxW + 1> tree_warmed_{};
     std::array<double, kBins> bin_acc_{};
     std::array<double, kBins> bin_tot_{};
     std::array<int64_t, kMaxW + 1> w_hist_{};

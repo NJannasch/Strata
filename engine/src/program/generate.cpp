@@ -30202,22 +30202,29 @@ int main(int argc, char** argv) {
 #ifdef STRATA_RTX30_CUDA
                         const double tree_draft_saved = sam_fast_skip_round ? (df2.sparse_kv_enabled() ? 1.48 : 1.05) : 0.0;
                         if (srv_rtx30_ev_on) srv_rtx30_ev.set_context(p);
-                        int T_tree = (!srv_rtx30_ev_on && o.draft_conf_set && o.draft_conf <= 0.0)
+                        int T_tree = (hs_on && req_df2)
+                            ? hs_ctrl.choose_tree(srv_tree16.parent, srv_tree16.reach, srv_tree16.T, tree_cap)
+                            : ((!srv_rtx30_ev_on && o.draft_conf_set && o.draft_conf <= 0.0)
 #else  // not STRATA_RTX30_CUDA: the base text
-                        int T_tree = (o.draft_conf_set && o.draft_conf <= 0.0)
+                        int T_tree = (hs_on && req_df2)
+                            ? hs_ctrl.choose_tree(srv_tree16.parent, srv_tree16.reach, srv_tree16.T, tree_cap)
+                            : ((o.draft_conf_set && o.draft_conf <= 0.0)
 #endif  // STRATA_RTX30_CUDA
                             ? std::min(tree_cap, srv_tree16.T)
 #ifdef STRATA_RTX30_CUDA
                             : (srv_rtx30_ev_on
                                    ? srv_rtx30_ev.choose_tree16_T(srv_tree16, tree_cap, tree_draft_saved)
-                                   : srv_dink.choose_tree16_T(srv_tree16, tree_cap, sam_fast_skip_round ? (df2.sparse_kv_enabled() ? 1.48 : 1.25) : 0.0));
+                                   : srv_dink.choose_tree16_T(srv_tree16, tree_cap, sam_fast_skip_round ? (df2.sparse_kv_enabled() ? 1.48 : 1.25) : 0.0)));
 #else  // not STRATA_RTX30_CUDA: the base text
-                            : srv_dink.choose_tree16_T(srv_tree16, tree_cap, sam_fast_skip_round ? (df2.sparse_kv_enabled() ? 1.48 : 1.25) : 0.0);
+                            : srv_dink.choose_tree16_T(srv_tree16, tree_cap, sam_fast_skip_round ? (df2.sparse_kv_enabled() ? 1.48 : 1.25) : 0.0));
 #endif  // STRATA_RTX30_CUDA
-                        if (T_tree >= 2 && (!srv_tree16.is_linear_prefix(T_tree) || T_tree - 1 > (int) drafts.size())) {
+                        if (T_tree <= 1) {
+                            T = 1;
+                            srv_round_tree = false;
+                        } else if (!srv_tree16.is_linear_prefix(T_tree) || T_tree - 1 > (int) drafts.size()) {
                             T = T_tree;
                             srv_round_tree = true;
-                        } else if (T_tree >= 2) {
+                        } else {
                             T = T_tree;
                             for (int i = 1; i < T_tree; ++i) {
                                 drafts[(size_t) (i - 1)] = srv_tree16.tok[i];
@@ -30772,8 +30779,14 @@ int main(int argc, char** argv) {
                     tr_k = 0;
                 }
                 if (spec_cost && use_mtp && timed_round && !from_sfx && !win_forced) policy.observe_probs(dwin_s.data(), T_mtp - 1, a);
-                if (hs_on && req_df2 && timed_round && !eos && !from_sfx && chain_n == 0 && !win_forced)
-                    hs_ctrl.observe(T_mtp, a, dwin_s.data(), (int) dwin_s.size(), std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
+                if (hs_on && req_df2 && timed_round && !eos && !from_sfx && chain_n == 0 && !win_forced) {
+                    const double hs_ms = std::chrono::duration<double, std::milli>(Clock::now() - round0).count();
+                    if (srv_round_tree)
+                        hs_ctrl.observe_tree(T_mtp, a, srv_tree16.parent, srv_tree16.reach, srv_tree16.T,
+                                             srv_tree_path, strata::spec::TreePlan16::kMaxT, hs_ms);
+                    else
+                        hs_ctrl.observe(T_mtp, a, dwin_s.data(), (int) dwin_s.size(), hs_ms);
+                }
                 if (dc_learning || dc_calib) policy.set_busy_age(std::chrono::duration<double>(Clock::now() - dc_busy_since).count());
                 if (timed_round && !eos && chain_n == 0 && ((sfx_pad > 0 && from_sfx) || win_forced))   // a window run for its size's sake: its time only
                     policy.observe_forced(T, std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
@@ -33164,9 +33177,11 @@ int main(int argc, char** argv) {
                 const int tree_cap = strata::spec::ubtree_exact_qsa_cap(
                     p, ubtree_qsa_cap, std::min<int>({strata::spec::TreePlan::kMaxT, S_mtp, room}));
                 if (tree_cap >= 2) {
-                    const int T_tree = (o.draft_conf_set && o.draft_conf <= 0.0)
-                        ? tree_cap
-                        : cur_tree.best_prefix_for_cost(tree_cap, ubtree_c0, ubtree_slope_hi, ub_ema_rate, 0.44, ubtree_slope_lo);
+                    const int T_tree = (cli_hs_on && spec_uses_df2)
+                        ? cli_hs_ctrl.choose_tree(cur_tree.parent, cur_tree.reach, cur_tree.T, tree_cap)
+                        : ((o.draft_conf_set && o.draft_conf <= 0.0)
+                               ? tree_cap
+                               : cur_tree.best_prefix_for_cost(tree_cap, ubtree_c0, ubtree_slope_hi, ub_ema_rate, 0.44, ubtree_slope_lo));
                     if (T_tree >= 2) {
                         T = T_tree;
                         use_tree_tokens = true;
@@ -33392,8 +33407,13 @@ int main(int argc, char** argv) {
                 ++t_cycle_n[(size_t) T];
             }
             if (spec_cost && use_mtp && timed_round && !from_sfx) policy.observe_probs(dwin.data(), T_mtp - 1, a);
-            if (cli_hs_on && spec_uses_df2 && timed_round && !from_sfx && chain_n == 0 && t_cycle.empty())
-                cli_hs_ctrl.observe(T_mtp, a, dwin.data(), (int) dwin.size(), round_ms);
+            if (cli_hs_on && spec_uses_df2 && timed_round && !from_sfx && chain_n == 0 && t_cycle.empty()) {
+                if (round_is_tree)
+                    cli_hs_ctrl.observe_tree(T_mtp, a, cur_tree.parent, cur_tree.reach, cur_tree.T,
+                                             tree_path, strata::spec::TreePlan::kMaxT, round_ms);
+                else
+                    cli_hs_ctrl.observe(T_mtp, a, dwin.data(), (int) dwin.size(), round_ms);
+            }
             if (timed_round && chain_n == 0) policy.observe(from_sfx, T, a, sfx_match, round_ms);
             else if (timed_round) policy.observe_chain(T_mtp, chain_n, a, cm, round_ms);
             if (rounds % 64 == 0)

@@ -151,6 +151,7 @@
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/draft_vocab.hpp"
 #include "strata/spec/window_rule.hpp"
+#include "strata/spec/hybridspec.hpp"
 #include "strata/spec/draft_source.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/spec/pack_bpe_codec.hpp"
@@ -1247,6 +1248,7 @@ struct Options {
     bool draft_mtp_spec_set = false;   ///< --draft-mtp-spec was given: it is also the window the MTP runs when --draft dflash2 falls back to it (the wider --spec was for DFlash2)
     double draft_mtp_min_p = -1.0;   ///< --draft-mtp-min-p P: the MTP requests' --spec-min-p under --draft auto (-1 = --spec-min-p)
     int draft_cap = 0;   ///< --draft-cap N: the widest verify window with --draft dflash2 (0 = by card class, see where the drafter loads)
+    bool hybridspec = false;   ///< --hybridspec (or STRATA_HYBRIDSPEC=1): throughput-aware Dinkelbach window controller for DFlash2
     /// A control vector on the residual stream (strata/kernels/cvec.hpp), with llama.cpp's flags: the
     /// `experimental-speed-projection` profile passes `--control-vector-scaled FILE:1.0 --control-vector-layer-range
     /// 4 44 --cvec-mode project --cvec-dir per-layer`.  None by default; --serve switches a loaded one per request.
@@ -4385,6 +4387,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--draft-conf") o.draft_conf = std::clamp(std::atof(next("--draft-conf")), 0.0, 1.0);
         else if (a == "--draft-cap") o.draft_cap = std::max(0, std::atoi(next("--draft-cap")));
+        else if (a == "--hybridspec") o.hybridspec = true;
         else if (a == "--control-vector") o.cvec_files.push_back({next("--control-vector"), 1.0f});
         else if (a == "--control-vector-scaled") {
             // FILE:SCALE, comma-separated; the LAST colon splits, so a Windows path (C:\...) keeps its drive
@@ -17204,6 +17207,9 @@ int main(int argc, char** argv) {
 #endif
         strata::core::kfd_settle::settle_before_ready();   // integrated gfx11 under Linux: until the kernel has stopped moving the registered arena (nothing elsewhere)
         strata::core::manifest::instance().write("ready");   // STRATA_MANIFEST (a no-op unless it is set)
+        const bool hs_on = o.hybridspec || strata::spec::hybridspec_env_on();
+        strata::spec::HybridSpecController hs_ctrl;
+        if (hs_on) std::fprintf(stderr, "strata serve: hybridspec throughput-aware DFlash2 controller enabled\n");
         // ---- window warm-up (lane DRAFT-COSTS): the first run of a window width builds its graph / pipeline (srv118 CUDA: a capture; Metal: the first execution), so a
         // width that the policy first picks inside a long request pays it there (M5 Max, IQ3_S: +60 ms on the first five-row lookup round, in the timed code request in 5 of 8 launches
         // with a table, because the release and the live costs happen to pay it in request 1).  One dummy window per allowed width 1..S, once, before the first request is read; it
@@ -17234,6 +17240,14 @@ int main(int argc, char** argv) {
                     std::snprintf(wb, sizeof wb, "%s%d:%.0f", wlist.empty() ? "" : " ", t,
                                   std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
                     wlist += wb;
+                    if (hs_on && wok && t <= strata::spec::HybridSpecController::kMaxW) {
+                        const Clock::time_point ts0 = Clock::now();
+                        if (ver.run(t, wtok.data(), 0, win_pool_fn, win_pool_user, wout.data(), werr) && !drive.d.failed) {
+                            const double steady_ms = std::chrono::duration<double, std::milli>(Clock::now() - ts0).count();
+                            // Add ~1.2 ms estimated draft+commit overhead for initial seed; online EMA refines exact round_ms.
+                            hs_ctrl.seed_width(t, steady_ms + (t > 1 ? 1.2 : 0.4));
+                        }
+                    }
                 }
                 std::fprintf(stderr, "strata serve: window warm-up: ms per width %s, total %.0f ms%s%s\n", wlist.c_str(),
                              std::chrono::duration<double, std::milli>(Clock::now() - w0).count(), wok ? "" : "; a window failed: ",
@@ -24130,6 +24144,7 @@ int main(int argc, char** argv) {
                         wr.chain_rows = chain_rows; wr.cap = S_mtp; wr.start = T; wr.spec_min_p = req_spec_min_p;
                         wr.draft_conf = o.draft_conf; wr.dprob = dprob.data();
                         T = strata::spec::choose_window(wr);
+                        if (hs_on && req_df2 && draft_on && !first_window) T = hs_ctrl.choose(dprob.data(), S_mtp);
                     }
                     if (first_window) T = merge_T > 0 ? merge_T : 1;
                     // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
@@ -24633,6 +24648,8 @@ int main(int argc, char** argv) {
                     tr_k = 0;
                 }
                 if (spec_cost && use_mtp && timed_round && !from_sfx && !win_forced) policy.observe_probs(dwin_s.data(), T_mtp - 1, a);
+                if (hs_on && req_df2 && timed_round && !eos && !from_sfx && chain_n == 0 && !win_forced)
+                    hs_ctrl.observe(T_mtp, a, dwin_s.data(), std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
                 if (dc_learning || dc_calib) policy.set_busy_age(std::chrono::duration<double>(Clock::now() - dc_busy_since).count());
                 if (timed_round && !eos && chain_n == 0 && ((sfx_pad > 0 && from_sfx) || win_forced))   // a window run for its size's sake: its time only
                     policy.observe_forced(T, std::chrono::duration<double, std::milli>(Clock::now() - round0).count());
@@ -24660,6 +24677,7 @@ int main(int argc, char** argv) {
                 b.tps[w] = b.n[w] == 0 ? tps : 0.65 * b.tps[w] + 0.35 * tps;
                 ++b.n[w];
             }
+            if (hs_on && use_df2 && strata::spec::hybridspec_log_on()) hs_ctrl.log_summary(S_mtp);
             if (draft_log && use_df2)
                 std::fprintf(stderr, "strata draft: request %lld drafter=%s window<=%d tokens=%lld rounds=%lld decode_ms=%.1f keep_ms=%.1f (%.3f per round)\n",
                              (long long) ++draft_req_count, req_df2 ? "dflash2" : "mtp", S_mtp, (long long) produced_n, (long long) (rounds - rounds_at_start),

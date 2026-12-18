@@ -6084,7 +6084,7 @@ __device__ __forceinline__ int nib_mask(uint32_t n) {
     return (int) ((b << 8) - b);
 }
 template<int TY, int SG> struct DotG {
-    __device__ static __forceinline__ float f(const void*, const block_q8_1*, int, int, const uint64_t*) { return 0.0f; }
+    __device__ static __forceinline__ float f(const void*, const block_q8_1*, int, int, const void*) { return 0.0f; }
 };
 template<int SG> struct DotG<22, SG> { __device__ static __forceinline__ float f(const void* vbq, const block_q8_1* bq8_1, int kbx, int iqs,
                                                       const uint64_t* grid) {
